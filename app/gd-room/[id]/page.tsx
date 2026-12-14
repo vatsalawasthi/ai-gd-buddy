@@ -54,6 +54,8 @@ export default function GDRoomPage() {
   const isMutedRef = useRef(false);
   const volumeRef = useRef(1);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const speechSessionRef = useRef(0);
   const speechTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -62,10 +64,16 @@ export default function GDRoomPage() {
   // Sync audio refs & persist volume
   useEffect(() => {
     isMutedRef.current = isMuted;
+    if (activeAudioRef.current) {
+      activeAudioRef.current.volume = isMuted ? 0 : volumeRef.current;
+    }
   }, [isMuted]);
 
   useEffect(() => {
     volumeRef.current = volume;
+    if (activeAudioRef.current) {
+      activeAudioRef.current.volume = isMutedRef.current ? 0 : volume;
+    }
     if (typeof window !== "undefined") {
       localStorage.setItem("ai-gd-volume", String(volume));
     }
@@ -84,12 +92,15 @@ export default function GDRoomPage() {
       }
     }
 
-    if (!("speechSynthesis" in window)) {
+    const hasHtmlAudio = typeof Audio !== "undefined";
+    const hasSpeechSynth = "speechSynthesis" in window;
+    if (!hasHtmlAudio && !hasSpeechSynth) {
       setTtsSupported(false);
       return;
     }
 
     const loadVoices = () => {
+      if (!hasSpeechSynth) return;
       const list = window.speechSynthesis.getVoices();
       if (list && list.length > 0) {
         voicesRef.current = list;
@@ -97,10 +108,14 @@ export default function GDRoomPage() {
     };
 
     loadVoices();
-    window.speechSynthesis.addEventListener("voiceschanged", loadVoices);
+    if (hasSpeechSynth) {
+      window.speechSynthesis.addEventListener("voiceschanged", loadVoices);
+    }
 
     return () => {
-      window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
+      if (hasSpeechSynth) {
+        window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
+      }
       stopSpeaking();
     };
   }, []);
@@ -242,6 +257,18 @@ export default function GDRoomPage() {
   const stopSpeaking = () => {
     speechSessionRef.current += 1;
     clearSpeechTimers();
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.onended = null;
+        activeAudioRef.current.onerror = null;
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = "";
+      } catch {
+        // Ignore HTML audio stop errors
+      }
+      activeAudioRef.current = null;
+    }
+    activeUtteranceRef.current = null;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
@@ -273,9 +300,15 @@ export default function GDRoomPage() {
     return chunks.length > 0 ? chunks : [cleaned];
   };
 
-  const pickVoiceForSpeaker = (speakerId?: string): { voice: SpeechSynthesisVoice | null; pitch: number } => {
+  const pickVoiceForSpeaker = (speakerId?: string): { voice: SpeechSynthesisVoice | null; pitch: number; ttsLang: string } => {
+    const accents = ["en", "en-GB", "en-IN", "en-AU"];
+    const hash = (speakerId || "default")
+      .split("")
+      .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const ttsLang = accents[hash % accents.length];
+
     if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      return { voice: null, pitch: 1.0 };
+      return { voice: null, pitch: 1.0, ttsLang };
     }
     if (voicesRef.current.length === 0) {
       voicesRef.current = window.speechSynthesis.getVoices() || [];
@@ -286,32 +319,33 @@ export default function GDRoomPage() {
     );
     const pool = englishVoices.length > 0 ? englishVoices : allVoices;
     if (pool.length === 0) {
-      return { voice: null, pitch: 1.0 };
+      return { voice: null, pitch: 1.0, ttsLang };
     }
 
-    // Prefer natural / local voices for reliability, then distribute across speakers
+    // Strongly prefer local OS voices so Chrome/Edge does not stall on offline cloud voices
     const ranked = [...pool].sort((a, b) => {
-      const aScore = (a.lang === "en-IN" ? 3 : a.lang === "en-US" || a.lang === "en-GB" ? 2 : 1) + (a.localService ? 2 : 0);
-      const bScore = (b.lang === "en-IN" ? 3 : b.lang === "en-US" || b.lang === "en-GB" ? 2 : 1) + (b.localService ? 2 : 0);
+      const aScore = (a.localService ? 10 : 0) + (a.lang === "en-IN" ? 3 : a.lang === "en-US" || a.lang === "en-GB" ? 2 : 1);
+      const bScore = (b.localService ? 10 : 0) + (b.lang === "en-IN" ? 3 : b.lang === "en-US" || b.lang === "en-GB" ? 2 : 1);
       return bScore - aScore;
     });
 
-    const hash = (speakerId || "default")
-      .split("")
-      .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
     const voice = ranked[hash % Math.min(ranked.length, 4)];
     const pitches = [0.96, 1.0, 1.04];
-    return { voice, pitch: pitches[hash % pitches.length] };
+    return { voice, pitch: pitches[hash % pitches.length], ttsLang };
   };
 
-  // Text-to-Speech Helper
+  // Text-to-Speech Helper (MP3 /api/tts primary + Web Speech API fallback)
   const speakText = (
     text: string,
     speakerId?: string,
     messageKey?: string,
     fromUserGesture = true
   ) => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    if (typeof window === "undefined") return;
+
+    const hasHtmlAudio = typeof Audio !== "undefined";
+    const hasSpeechSynth = "speechSynthesis" in window;
+    if (!hasHtmlAudio && !hasSpeechSynth) {
       setTtsSupported(false);
       return;
     }
@@ -329,9 +363,23 @@ export default function GDRoomPage() {
     const currentSession = ++speechSessionRef.current;
     clearSpeechTimers();
 
-    const wasActive =
-      window.speechSynthesis.speaking || window.speechSynthesis.pending;
-    if (wasActive) {
+    if (activeAudioRef.current) {
+      try {
+        activeAudioRef.current.onended = null;
+        activeAudioRef.current.onerror = null;
+        activeAudioRef.current.pause();
+        activeAudioRef.current.src = "";
+      } catch {
+        // Ignore stop errors
+      }
+      activeAudioRef.current = null;
+    }
+    activeUtteranceRef.current = null;
+
+    const wasSynthActive =
+      hasSpeechSynth &&
+      (window.speechSynthesis.speaking || window.speechSynthesis.pending);
+    if (wasSynthActive) {
       try {
         window.speechSynthesis.cancel();
       } catch {
@@ -339,8 +387,12 @@ export default function GDRoomPage() {
       }
     }
 
-    const startPlayback = () => {
-      if (speechSessionRef.current !== currentSession || isMutedRef.current) {
+    const { voice, pitch, ttsLang } = pickVoiceForSpeaker(speakerId);
+
+    const speakWithWebSpeech = (startIdx: number) => {
+      if (!hasSpeechSynth || speechSessionRef.current !== currentSession || isMutedRef.current) {
+        setActiveSpeakerId(null);
+        setSpeakingMessageKey(null);
         return;
       }
 
@@ -350,8 +402,7 @@ export default function GDRoomPage() {
         // Ignore resume errors
       }
 
-      const { voice, pitch } = pickVoiceForSpeaker(speakerId);
-      let chunkIndex = 0;
+      let chunkIndex = startIdx;
       let started = false;
 
       if (speakerId) setActiveSpeakerId(speakerId);
@@ -367,6 +418,7 @@ export default function GDRoomPage() {
         }
 
         if (chunkIndex >= chunks.length) {
+          activeUtteranceRef.current = null;
           pendingSpeechRef.current = null;
           setActiveSpeakerId(null);
           setSpeakingMessageKey(null);
@@ -374,11 +426,12 @@ export default function GDRoomPage() {
         }
 
         const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
+        activeUtteranceRef.current = utterance;
         utterance.volume = Math.max(0, Math.min(1, volumeRef.current));
         utterance.rate = 1.0;
         utterance.pitch = pitch;
         utterance.lang = voice?.lang || "en-US";
-        if (voice) {
+        if (voice && voice.localService) {
           utterance.voice = voice;
         }
 
@@ -420,7 +473,6 @@ export default function GDRoomPage() {
 
       speakNextChunk();
 
-      // Catch browsers that silently ignore speechSynthesis.speak() before user gesture
       if (!fromUserGesture) {
         autoplayWatchdogRef.current = setTimeout(() => {
           if (
@@ -438,10 +490,83 @@ export default function GDRoomPage() {
       }
     };
 
-    if (wasActive) {
-      speechTimeoutRef.current = setTimeout(startPlayback, 60);
+    const speakWithHtmlAudio = (startIdx: number) => {
+      if (!hasHtmlAudio) {
+        speakWithWebSpeech(startIdx);
+        return;
+      }
+
+      let chunkIndex = startIdx;
+
+      const playNextChunk = async () => {
+        if (
+          speechSessionRef.current !== currentSession ||
+          isMutedRef.current ||
+          volumeRef.current <= 0
+        ) {
+          return;
+        }
+
+        if (chunkIndex >= chunks.length) {
+          activeAudioRef.current = null;
+          pendingSpeechRef.current = null;
+          setActiveSpeakerId(null);
+          setSpeakingMessageKey(null);
+          return;
+        }
+
+        const audioUrl = `/api/tts?text=${encodeURIComponent(
+          chunks[chunkIndex]
+        )}&lang=${encodeURIComponent(ttsLang)}`;
+
+        const audio = new Audio(audioUrl);
+        audio.volume = Math.max(0, Math.min(1, volumeRef.current));
+        activeAudioRef.current = audio;
+
+        audio.onplay = () => {
+          if (speechSessionRef.current !== currentSession) return;
+          pendingSpeechRef.current = null;
+          setAudioBlocked(false);
+          if (speakerId) setActiveSpeakerId(speakerId);
+          if (messageKey) setSpeakingMessageKey(messageKey);
+        };
+
+        audio.onended = () => {
+          if (speechSessionRef.current !== currentSession) return;
+          chunkIndex += 1;
+          playNextChunk();
+        };
+
+        audio.onerror = () => {
+          if (speechSessionRef.current !== currentSession) return;
+          activeAudioRef.current = null;
+          // Fall back cleanly to browser Web Speech Synthesis
+          speakWithWebSpeech(chunkIndex);
+        };
+
+        try {
+          await audio.play();
+        } catch (err: any) {
+          if (speechSessionRef.current !== currentSession) return;
+          activeAudioRef.current = null;
+          if (err?.name === "NotAllowedError") {
+            pendingSpeechRef.current = { text, speakerId, messageKey };
+            setAudioBlocked(true);
+            setActiveSpeakerId(null);
+            setSpeakingMessageKey(null);
+          } else {
+            speakWithWebSpeech(chunkIndex);
+          }
+        }
+      };
+
+      playNextChunk();
+    };
+
+    if (wasSynthActive) {
+      speechTimeoutRef.current = setTimeout(() => speakWithHtmlAudio(0), 60);
     } else {
-      startPlayback();
+      speakWithHtmlAudio(0);
     }
   };
 
