@@ -35,6 +35,11 @@ export default function GDRoomPage() {
   // Turn & Active Speaker State
   const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
   const [isAiResponding, setIsAiResponding] = useState(false);
+  const [aiStatus, setAiStatus] = useState<{
+    configured: boolean;
+    activeModel?: string | null;
+    lastError?: string | null;
+  } | null>(null);
 
   // Timer State
   const [remainingSeconds, setRemainingSeconds] = useState<number>(600);
@@ -180,6 +185,9 @@ export default function GDRoomPage() {
         const data = await sessRes.json();
         setSession(data.session);
         setMessages(data.messages || []);
+        if (data.aiStatus) {
+          setAiStatus(data.aiStatus);
+        }
 
         // If session was already completed, go to report
         if (data.session.status === "completed" && data.session.evaluationId) {
@@ -847,6 +855,7 @@ export default function GDRoomPage() {
 
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Turn processing failed");
+      if (data.aiStatus) setAiStatus(data.aiStatus);
 
       setIsAiResponding(false);
       isAiRespondingRef.current = false;
@@ -899,6 +908,7 @@ export default function GDRoomPage() {
       });
 
       const data = await res.json();
+      if (data.aiStatus) setAiStatus(data.aiStatus);
       setIsAiResponding(false);
       isAiRespondingRef.current = false;
 
@@ -1052,6 +1062,29 @@ export default function GDRoomPage() {
             <span className="text-[10px] font-semibold text-purple-300 px-2 py-0.5 rounded bg-purple-950/70 border border-purple-900">
               {session?.sessionType || "Placement GD"}
             </span>
+            {aiStatus && (
+              <span
+                title={
+                  aiStatus.lastError
+                    ? `Gemini fallback active: ${aiStatus.lastError}`
+                    : aiStatus.configured
+                    ? `Live Gemini AI (${aiStatus.activeModel || "flash"})`
+                    : "GEMINI_API_KEY not configured — using adaptive fallback arguments"
+                }
+                className={`text-[10px] font-semibold px-2 py-0.5 rounded border inline-flex items-center gap-1 ${
+                  aiStatus.configured && !aiStatus.lastError
+                    ? "text-emerald-300 bg-emerald-950/50 border-emerald-800/70"
+                    : "text-amber-300 bg-amber-950/50 border-amber-800/70"
+                }`}
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                {aiStatus.configured && !aiStatus.lastError
+                  ? `Gemini Live (${aiStatus.activeModel || "Flash"})`
+                  : aiStatus.configured
+                  ? "Gemini Fallback (Check API Key)"
+                  : "Adaptive Mode (Add GEMINI_API_KEY)"}
+              </span>
+            )}
           </div>
           <h1 className="text-base sm:text-lg font-bold text-white line-clamp-1">
             {session?.topicTitle}

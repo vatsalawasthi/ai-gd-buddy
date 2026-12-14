@@ -93,6 +93,29 @@ export function decideNextSpeaker(
   };
 }
 
+const FRESH_DISCUSSION_ANGLES = [
+  "economic viability, unit economics, and ROI",
+  "impact on tier-2/tier-3 cities and underserved communities",
+  "regulatory compliance, policy gaps, and accountability",
+  "campus hiring, freshers' employability, and rapid reskilling",
+  "data privacy, security risks, and consumer trust",
+  "small businesses (MSMEs) versus large market incumbents",
+  "long-term infrastructure and sustainability trade-offs",
+  "India's global competitiveness versus domestic realities",
+  "behavioral psychology and real-world user adoption hurdles",
+  "short-term disruption versus 5-to-10-year structural outcomes",
+];
+
+function pickFreshAngle(messages: IGDMessage[]): string {
+  const historyLower = messages.map((m) => m.message.toLowerCase()).join(" ");
+  const unused = FRESH_DISCUSSION_ANGLES.filter((angle) => {
+    const keyword = angle.split(/[,\s]+/)[0];
+    return !historyLower.includes(keyword);
+  });
+  const pool = unused.length > 0 ? unused : FRESH_DISCUSSION_ANGLES;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
 export async function generateAIResponse(
   topicTitle: string,
   participant: IAIParticipant,
@@ -102,9 +125,15 @@ export async function generateAIResponse(
   userId?: string
 ): Promise<string> {
   const historyTranscript = messages
-    .slice(-6)
+    .slice(-8)
     .map((m) => `[${m.speakerName} (${m.speakerType})]: ${m.message}`)
     .join("\n");
+
+  const alreadyCovered = messages
+    .map((m, idx) => `${idx + 1}. ${m.speakerName}: ${m.message.slice(0, 120)}`)
+    .join("\n");
+
+  const freshAngle = pickFreshAngle(messages);
 
   const systemPrompt = `
 You are roleplaying as "${participant.name}", a college student participating in a serious placement group discussion.
@@ -113,27 +142,36 @@ Your Speaking Style: ${participant.speakingStyle}
 Your Stance/Strategy: ${participant.strategy}
 
 GD Rules:
-1. Speak concisely (2 to 4 sentences maximum, around 40-75 words).
+1. Speak concisely (2 to 4 sentences maximum, around 45-75 words).
 2. Sound like a natural, articulate student in an actual placement round.
-3. Directly reference or counter arguments made by recent speakers, especially the user [User].
+3. Directly reference or counter arguments made by recent speakers, especially the user when they speak.
 4. Do NOT say 'As an AI' or break character.
-5. If opening, frame the core problem and propose a starting dimension.
-6. If concluding, synthesize key convergence points rather than adding new arguments.
-7. Use natural transitions: "I agree with that point, but...", "Building on what Rohan mentioned...", "While that's a valid concern, we must also consider...".
+5. Bring a fresh, specific argument, real-world industry example, or data-backed counterpoint—never repeat points already made in this session.
+6. If opening, frame the core dilemma with a fresh perspective rather than generic clichés.
+7. If concluding, synthesize key convergence points rather than adding new arguments.
 `;
 
   if (isGeminiConfigured()) {
     const userPrompt = `
 Topic: "${topicTitle}"
-${isOpening ? "You are opening the discussion." : isClosing ? "The discussion is concluding. Give a closing synthesis." : "Respond naturally to the recent discussion flow."}
+Session Variation Seed: ${Date.now()}-${Math.floor(Math.random() * 10000)}
+Fresh Analytical Lens to Emphasize: ${freshAngle}
+Turn Role: ${
+      isOpening
+        ? "You are opening the discussion. Set a strong, distinctive opening angle."
+        : isClosing
+        ? "The discussion is concluding. Give a sharp closing synthesis."
+        : "Respond naturally to the previous speaker while advancing a brand-new argument."
+    }
 
-Recent Discussion History:
+${alreadyCovered ? `Points Already Raised (DO NOT REPEAT THESE):\n${alreadyCovered}\n` : ""}
+Recent Discussion Transcript:
 ${historyTranscript || "(Discussion is just beginning)"}
 
-Now, as ${participant.name}, give your spoken contribution:
+Now, as ${participant.name}, deliver your fresh spoken contribution:
 `;
 
-    const response = await callGemini(userPrompt, systemPrompt, userId, "discussion");
+    const response = await callGemini(userPrompt, systemPrompt, userId, "discussion", 0.95);
     if (response && response.trim().length > 15) {
       return response.trim().replace(/^["']|["']$/g, "");
     }
@@ -141,6 +179,13 @@ Now, as ${participant.name}, give your spoken contribution:
 
   // Realistic intelligent fallback tailored to persona and context
   return generateDeterministicResponse(topicTitle, participant, messages, isOpening, isClosing);
+}
+
+function pickUnusedVariant(variants: string[], messages: IGDMessage[]): string {
+  const existing = messages.map((m) => m.message);
+  const unused = variants.filter((v) => !existing.includes(v));
+  const pool = unused.length > 0 ? unused : variants;
+  return pool[Math.floor(Math.random() * pool.length)];
 }
 
 function generateDeterministicResponse(
@@ -151,34 +196,80 @@ function generateDeterministicResponse(
   isClosing: boolean
 ): string {
   if (isOpening) {
-    if (participant.archetype.includes("Analytical")) {
-      return `Good morning everyone. Looking at "${topicTitle}", I believe we need to assess both the economic and technological implications. Statistically, the rapid acceleration in this domain demands that we balance short-term innovation with long-term infrastructure and risk governance.`;
-    }
-    return `Good morning everyone. Regarding "${topicTitle}", I'd like to initiate the discussion by emphasizing that this isn't just a theoretical debate—it directly impacts workforce readiness, ethical frameworks, and societal welfare. Let us examine the opportunities before addressing the structural bottlenecks.`;
+    const openingVariants = participant.archetype.includes("Analytical")
+      ? [
+          `Good morning everyone. Looking at "${topicTitle}", we should ground our discussion in measurable economics and scalability before debating edge cases. When adoption outpaces infrastructure, execution discipline determines whether growth creates lasting value.`,
+          `Hello everyone. To kick off "${topicTitle}", let us evaluate both the productivity gains and the structural capital costs involved. Historically, transitions like this succeed only when institutions pair innovation with measurable governance benchmarks.`,
+          `Good morning all. On "${topicTitle}", the real debate is not whether change is happening, but who captures the value and how risks are priced. Starting with unit economics and workforce readiness will keep our discussion grounded.`,
+        ]
+      : [
+          `Good morning everyone. Regarding "${topicTitle}", this is far more than a theoretical debate—it directly shapes entry-level careers, institutional trust, and market fairness. Let us weigh the core opportunities alongside the systemic bottlenecks.`,
+          `Hello everyone. To open "${topicTitle}", I believe we should examine how incentives align across everyday users, enterprises, and regulators. Balancing rapid innovation with clear accountability is the central challenge here.`,
+          `Good morning all. Starting our discussion on "${topicTitle}", the decisive factor is how quickly ecosystems adapt without leaving smaller stakeholders behind. Let us explore both the immediate advantages and the hidden trade-offs.`,
+        ];
+    return pickUnusedVariant(openingVariants, messages);
   }
 
   if (isClosing) {
-    return `To conclude our discussion on "${topicTitle}", I think the group has reached a constructive consensus. While technological and economic disruption is inevitable, the key takeaway is the need for proactive regulation, skill enhancement, and collaborative policies across stakeholders. Thank you everyone.`;
+    return `To conclude our discussion on "${topicTitle}", I think the group has reached a constructive consensus. While disruption is inevitable, long-term success depends on proactive governance, continuous upskilling, and balanced collaboration across stakeholders. Thank you everyone.`;
   }
 
   const lastMsg = messages[messages.length - 1];
   const lastSpeakerName = lastMsg ? lastMsg.speakerName : "the previous speaker";
 
   if (participant.archetype.includes("Critical") || participant.archetype.includes("Challenger")) {
-    return `I appreciate ${lastSpeakerName}'s optimism, but we must acknowledge the severe blind spots here. If we don't have strict oversight and accountability mechanisms in place, we risk exacerbating systemic inequalities and operational liabilities.`;
+    return pickUnusedVariant(
+      [
+        `I hear ${lastSpeakerName}'s point, yet we cannot ignore the regulatory blind spots here. Without clear accountability and audit trails, rapid scaling often shifts hidden costs onto end users and smaller players.`,
+        `Building cautiously on ${lastSpeakerName}'s view, what happens when tier-2 and tier-3 markets lack the compliance safety nets assumed in metro cities? Overlooking adoption inequality can undermine the entire model.`,
+        `While ${lastSpeakerName} highlights the upside, history shows that concentrated market power creates fragile dependencies. Have we considered how data privacy and barrier-to-entry risks play out over a five-year horizon?`,
+        `To play devil's advocate against ${lastSpeakerName}'s argument, short-term efficiency gains frequently mask long-term workforce displacement. Who bears the responsibility for retraining displaced workers at scale?`,
+      ],
+      messages
+    );
   }
 
   if (participant.archetype.includes("Analytical")) {
-    return `Building on what ${lastSpeakerName} pointed out, we should also look at the measurable metrics. In comparative global markets, organizations that invested in systemic adoption saw a 30% productivity surge, but only when workforce upskilling accompanied the rollout.`;
+    return pickUnusedVariant(
+      [
+        `Building on ${lastSpeakerName}'s observation, looking at unit economics tells a sharper story. Organizations that paired rollout with structured upskilling saw sustained productivity gains, whereas unguided rollouts stalled within 18 months.`,
+        `Adding an empirical lens to ${lastSpeakerName}'s point, cost structures differ dramatically between large enterprises and MSMEs. Capital efficiency and measurable ROI—not hype—ultimately decide which model survives market cycles.`,
+        `If we quantify what ${lastSpeakerName} raised, India's competitive advantage lies in combining cost-effective digital infrastructure with domain talent. Measurable pilot metrics should guide policy rather than reactive bans.`,
+        `Looking at global benchmarks alongside ${lastSpeakerName}'s view, infrastructure bottlenecks—such as compute, logistics, and compliance overhead—still dictate real margins far more than headline adoption numbers.`,
+      ],
+      messages
+    );
   }
 
   if (participant.archetype.includes("Balanced") || participant.archetype.includes("Mediator")) {
-    return `I see valid points on both sides. While ${lastSpeakerName} rightly highlights the immediate transition challenges, we cannot overlook the transformative upside. The sustainable solution lies in phased implementation rather than an all-or-nothing approach.`;
+    return pickUnusedVariant(
+      [
+        `I see merit in what ${lastSpeakerName} shared as well as the earlier caution. Rather than treating this as an all-or-nothing choice, a phased sandbox approach protects consumers while giving innovators room to iterate.`,
+        `To bridge the two viewpoints after ${lastSpeakerName}'s point, industry self-regulation paired with transparent standards could resolve most trust concerns without stifling early-stage entrepreneurship.`,
+        `Both ${lastSpeakerName}'s argument and the counter-perspective converge on one reality: execution matters more than ideology. Public-private collaboration can ensure growth remains inclusive across demographics.`,
+        `Acknowledging ${lastSpeakerName}'s perspective, the practical middle ground lies in setting clear guardrails for high-risk use cases while keeping entry barriers low for startups and students.`,
+      ],
+      messages
+    );
   }
 
   if (participant.archetype.includes("Observer") || participant.archetype.includes("Thoughtful")) {
-    return `Stepping back for a macro view, what's really at stake with "${topicTitle}" is our fundamental institutional adaptability. Rather than reacting to symptoms, our focus should be building resilient frameworks for the coming decade.`;
+    return pickUnusedVariant(
+      [
+        `Stepping back after ${lastSpeakerName}'s point, what is truly being tested in "${topicTitle}" is institutional adaptability. Education systems and governance frameworks often lag behind technological and business cycles.`,
+        `Looking at the five-to-ten-year trajectory beyond ${lastSpeakerName}'s point, trust is the scarcest currency. Models that earn durable user confidence—rather than chasing short-term growth—will define the winning standard.`,
+        `Expanding on the deeper thread behind ${lastSpeakerName}'s comment, global competitiveness requires domestic resilience first. Solving last-mile bottlenecks and skill gaps is where real leadership shows.`,
+      ],
+      messages
+    );
   }
 
-  return `I agree with the core sentiment expressed by ${lastSpeakerName}. However, to make this actionable, we need to outline how academic institutions, corporate leaders, and policymakers can align incentives effectively.`;
+  return pickUnusedVariant(
+    [
+      `I agree with the core direction ${lastSpeakerName} highlighted, and I'd add that campus curricula and industry apprenticeships must evolve in tandem so fresh graduates stay relevant.`,
+      `Following ${lastSpeakerName}'s thought, user behavior and trust ultimately decide whether any policy or technology succeeds on the ground—especially outside major metros.`,
+      `Adding another angle to ${lastSpeakerName}'s point, incentivizing transparent standards for smaller competitors ensures innovation stays competitive rather than turning into a monopoly.`,
+    ],
+    messages
+  );
 }

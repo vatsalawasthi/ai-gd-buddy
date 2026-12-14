@@ -4,6 +4,7 @@ import { safeConnectToDatabase } from "@/lib/mongodb";
 import GDSession from "@/models/GDSession";
 import GDMessage from "@/models/GDMessage";
 import { decideNextSpeaker, generateAIResponse } from "@/services/ai/discussionEngine";
+import { getGeminiStatus } from "@/services/ai/gemini";
 import { memoryStore } from "@/lib/memoryStore";
 
 export async function POST(
@@ -87,6 +88,7 @@ export async function POST(
             userMessage: savedUserMessage,
             aiMessage: newAiMessage,
             decision,
+            aiStatus: getGeminiStatus(),
           });
         }
       } catch (dbErr) {
@@ -165,6 +167,7 @@ export async function POST(
       userMessage: savedUserMessage,
       aiMessage: newAiMessage,
       decision,
+      aiStatus: getGeminiStatus(),
     });
   } catch (error: any) {
     console.error("[Turn Error]:", error);

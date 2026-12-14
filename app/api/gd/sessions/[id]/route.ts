@@ -6,6 +6,7 @@ import GDMessage from "@/models/GDMessage";
 import GDEvaluation from "@/models/GDEvaluation";
 import UserProgress from "@/models/UserProgress";
 import { evaluateGDSession } from "@/services/evaluation/evaluator";
+import { getGeminiStatus } from "@/services/ai/gemini";
 import { memoryStore } from "@/lib/memoryStore";
 
 export async function GET(
@@ -44,7 +45,7 @@ export async function GET(
             evaluation = await GDEvaluation.findById(session.evaluationId);
           }
 
-          return NextResponse.json({ session, messages, evaluation });
+          return NextResponse.json({ session, messages, evaluation, aiStatus: getGeminiStatus() });
         }
       } catch (dbErr) {
         // Fall back to memoryStore
@@ -66,6 +67,7 @@ export async function GET(
       session: memSession,
       messages: memMessages,
       evaluation: memEvaluation,
+      aiStatus: getGeminiStatus(),
     });
   } catch (error: any) {
     return NextResponse.json(
