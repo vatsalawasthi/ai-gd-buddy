@@ -44,6 +44,7 @@ export default function GDRoomPage() {
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [autoFlow, setAutoFlow] = useState(true);
+  const [isSpeaking, setIsSpeaking] = useState(false);
   const [ttsSupported, setTtsSupported] = useState(true);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [speakingMessageKey, setSpeakingMessageKey] = useState<string | null>(null);
@@ -55,6 +56,7 @@ export default function GDRoomPage() {
   const isMutedRef = useRef(false);
   const volumeRef = useRef(1);
   const autoFlowRef = useRef(true);
+  const isSpeakingRef = useRef(false);
   const isRecordingRef = useRef(false);
   const isAiRespondingRef = useRef(false);
   const userInputRef = useRef("");
@@ -66,6 +68,7 @@ export default function GDRoomPage() {
   const speechSessionRef = useRef(0);
   const speechTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const chunkWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSpeechRef = useRef<{ text: string; speakerId?: string; messageKey?: string; autoAdvanceAfter?: boolean } | null>(null);
 
@@ -296,12 +299,24 @@ export default function GDRoomPage() {
       clearTimeout(autoplayWatchdogRef.current);
       autoplayWatchdogRef.current = null;
     }
+    if (chunkWatchdogRef.current) {
+      clearTimeout(chunkWatchdogRef.current);
+      chunkWatchdogRef.current = null;
+    }
+  };
+
+  const setSpeakingState = (speaking: boolean, speakerId: string | null, messageKey: string | null) => {
+    isSpeakingRef.current = speaking;
+    setIsSpeaking(speaking);
+    setActiveSpeakerId(speakerId);
+    setSpeakingMessageKey(messageKey);
   };
 
   const scheduleNextAutoTurn = (delayMs = 1500) => {
     clearAutoTurnTimer();
     if (
       !autoFlowRef.current ||
+      isSpeakingRef.current ||
       isRecordingRef.current ||
       isAiRespondingRef.current ||
       evaluatingRef.current ||
@@ -315,6 +330,7 @@ export default function GDRoomPage() {
       autoTurnTimerRef.current = null;
       if (
         !autoFlowRef.current ||
+        isSpeakingRef.current ||
         isRecordingRef.current ||
         isAiRespondingRef.current ||
         evaluatingRef.current ||
@@ -350,8 +366,7 @@ export default function GDRoomPage() {
         // Ignore browser speech cancel errors
       }
     }
-    setActiveSpeakerId(null);
-    setSpeakingMessageKey(null);
+    setSpeakingState(false, null, null);
   };
 
   const splitIntoSpeechChunks = (text: string): string[] => {
@@ -430,10 +445,9 @@ export default function GDRoomPage() {
 
     if (isMutedRef.current || volumeRef.current <= 0) {
       pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
-      setActiveSpeakerId(null);
-      setSpeakingMessageKey(null);
+      setSpeakingState(false, null, null);
       if (autoAdvanceAfter) {
-        scheduleNextAutoTurn(5000);
+        scheduleNextAutoTurn(4500);
       }
       return;
     }
@@ -444,6 +458,7 @@ export default function GDRoomPage() {
     const currentSession = ++speechSessionRef.current;
     clearSpeechTimers();
     clearAutoTurnTimer();
+    setSpeakingState(true, speakerId || null, messageKey || null);
 
     if (activeAudioRef.current) {
       try {
@@ -473,8 +488,10 @@ export default function GDRoomPage() {
 
     const speakWithWebSpeech = (startIdx: number) => {
       if (!hasSpeechSynth || speechSessionRef.current !== currentSession || isMutedRef.current) {
-        setActiveSpeakerId(null);
-        setSpeakingMessageKey(null);
+        setSpeakingState(false, null, null);
+        if (autoAdvanceAfter) {
+          scheduleNextAutoTurn(3000);
+        }
         return;
       }
 
@@ -487,8 +504,7 @@ export default function GDRoomPage() {
       let chunkIndex = startIdx;
       let started = false;
 
-      if (speakerId) setActiveSpeakerId(speakerId);
-      if (messageKey) setSpeakingMessageKey(messageKey);
+      setSpeakingState(true, speakerId || null, messageKey || null);
 
       const speakNextChunk = () => {
         if (
@@ -500,17 +516,21 @@ export default function GDRoomPage() {
         }
 
         if (chunkIndex >= chunks.length) {
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           activeUtteranceRef.current = null;
           pendingSpeechRef.current = null;
-          setActiveSpeakerId(null);
-          setSpeakingMessageKey(null);
+          setSpeakingState(false, null, null);
           if (autoAdvanceAfter) {
             scheduleNextAutoTurn(1400);
           }
           return;
         }
 
-        const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
+        const chunkText = chunks[chunkIndex];
+        const utterance = new SpeechSynthesisUtterance(chunkText);
         activeUtteranceRef.current = utterance;
         utterance.volume = Math.max(0, Math.min(1, volumeRef.current));
         utterance.rate = 1.0;
@@ -520,39 +540,63 @@ export default function GDRoomPage() {
           utterance.voice = voice;
         }
 
+        const armSynthWatchdog = () => {
+          if (chunkWatchdogRef.current) clearTimeout(chunkWatchdogRef.current);
+          chunkWatchdogRef.current = setTimeout(() => {
+            if (speechSessionRef.current !== currentSession) return;
+            try {
+              window.speechSynthesis.cancel();
+            } catch {
+              // Ignore cancel errors
+            }
+            chunkIndex += 1;
+            speakNextChunk();
+          }, Math.max(10000, chunkText.length * 130));
+        };
+
         utterance.onstart = () => {
           if (speechSessionRef.current !== currentSession) return;
           started = true;
           pendingSpeechRef.current = null;
           setAudioBlocked(false);
-          if (speakerId) setActiveSpeakerId(speakerId);
-          if (messageKey) setSpeakingMessageKey(messageKey);
+          setSpeakingState(true, speakerId || null, messageKey || null);
+          armSynthWatchdog();
         };
 
         utterance.onend = () => {
           if (speechSessionRef.current !== currentSession) return;
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           chunkIndex += 1;
           speakNextChunk();
         };
 
         utterance.onerror = (event: any) => {
           if (speechSessionRef.current !== currentSession) return;
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           const errCode = event?.error;
           if (errCode === "not-allowed" || (!started && !fromUserGesture)) {
             pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
-            setActiveSpeakerId(null);
-            setSpeakingMessageKey(null);
+            setSpeakingState(false, null, null);
             return;
           }
           if (errCode === "interrupted" || errCode === "canceled") {
             return;
           }
           console.warn("[TTS SpeechSynthesis Error]:", errCode || event);
-          setActiveSpeakerId(null);
-          setSpeakingMessageKey(null);
+          setSpeakingState(false, null, null);
+          if (autoAdvanceAfter) {
+            scheduleNextAutoTurn(2500);
+          }
         };
 
+        armSynthWatchdog();
         window.speechSynthesis.speak(utterance);
       };
 
@@ -568,8 +612,7 @@ export default function GDRoomPage() {
           ) {
             pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
-            setActiveSpeakerId(null);
-            setSpeakingMessageKey(null);
+            setSpeakingState(false, null, null);
           }
         }, 700);
       }
@@ -582,6 +625,7 @@ export default function GDRoomPage() {
       }
 
       let chunkIndex = startIdx;
+      setSpeakingState(true, speakerId || null, messageKey || null);
 
       const playNextChunk = async () => {
         if (
@@ -593,40 +637,82 @@ export default function GDRoomPage() {
         }
 
         if (chunkIndex >= chunks.length) {
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           activeAudioRef.current = null;
           pendingSpeechRef.current = null;
-          setActiveSpeakerId(null);
-          setSpeakingMessageKey(null);
+          setSpeakingState(false, null, null);
           if (autoAdvanceAfter) {
             scheduleNextAutoTurn(1400);
           }
           return;
         }
 
+        const chunkText = chunks[chunkIndex];
         const audioUrl = `/api/tts?text=${encodeURIComponent(
-          chunks[chunkIndex]
+          chunkText
         )}&lang=${encodeURIComponent(ttsLang)}`;
 
         const audio = new Audio(audioUrl);
         audio.volume = Math.max(0, Math.min(1, volumeRef.current));
         activeAudioRef.current = audio;
 
+        let startedPlaying = false;
+        if (chunkWatchdogRef.current) clearTimeout(chunkWatchdogRef.current);
+        // If audio fails to start within 4.5s (e.g. network stall), fall back to Web Speech
+        chunkWatchdogRef.current = setTimeout(() => {
+          if (speechSessionRef.current !== currentSession || startedPlaying) return;
+          try {
+            audio.onended = null;
+            audio.onerror = null;
+            audio.pause();
+            audio.src = "";
+          } catch {
+            // Ignore cleanup errors
+          }
+          activeAudioRef.current = null;
+          speakWithWebSpeech(chunkIndex);
+        }, 4500);
+
         audio.onplay = () => {
           if (speechSessionRef.current !== currentSession) return;
+          startedPlaying = true;
           pendingSpeechRef.current = null;
           setAudioBlocked(false);
-          if (speakerId) setActiveSpeakerId(speakerId);
-          if (messageKey) setSpeakingMessageKey(messageKey);
+          setSpeakingState(true, speakerId || null, messageKey || null);
+
+          if (chunkWatchdogRef.current) clearTimeout(chunkWatchdogRef.current);
+          chunkWatchdogRef.current = setTimeout(() => {
+            if (speechSessionRef.current !== currentSession) return;
+            try {
+              audio.pause();
+              audio.src = "";
+            } catch {
+              // Ignore cleanup errors
+            }
+            chunkIndex += 1;
+            playNextChunk();
+          }, Math.max(12000, chunkText.length * 130));
         };
 
         audio.onended = () => {
           if (speechSessionRef.current !== currentSession) return;
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           chunkIndex += 1;
           playNextChunk();
         };
 
         audio.onerror = () => {
           if (speechSessionRef.current !== currentSession) return;
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           activeAudioRef.current = null;
           // Fall back cleanly to browser Web Speech Synthesis
           speakWithWebSpeech(chunkIndex);
@@ -636,12 +722,15 @@ export default function GDRoomPage() {
           await audio.play();
         } catch (err: any) {
           if (speechSessionRef.current !== currentSession) return;
+          if (chunkWatchdogRef.current) {
+            clearTimeout(chunkWatchdogRef.current);
+            chunkWatchdogRef.current = null;
+          }
           activeAudioRef.current = null;
           if (err?.name === "NotAllowedError") {
             pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
-            setActiveSpeakerId(null);
-            setSpeakingMessageKey(null);
+            setSpeakingState(false, null, null);
           } else {
             speakWithWebSpeech(chunkIndex);
           }
@@ -759,6 +848,9 @@ export default function GDRoomPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Turn processing failed");
 
+      setIsAiResponding(false);
+      isAiRespondingRef.current = false;
+
       // Replace user message with persisted document and append AI response
       if (data.aiMessage) {
         setMessages((prev) => {
@@ -778,6 +870,9 @@ export default function GDRoomPage() {
           true,
           true
         );
+      } else {
+        setActiveSpeakerId(null);
+        scheduleNextAutoTurn(1600);
       }
     } catch (err: any) {
       setError(err.message || "Failed to process turn");
@@ -804,7 +899,10 @@ export default function GDRoomPage() {
       });
 
       const data = await res.json();
-      if (data.aiMessage) {
+      setIsAiResponding(false);
+      isAiRespondingRef.current = false;
+
+      if (res.ok && data.aiMessage) {
         setMessages((prev) => [...prev, data.aiMessage]);
         speakText(
           data.aiMessage.message,
@@ -813,14 +911,69 @@ export default function GDRoomPage() {
           true,
           true
         );
+      } else if (autoFlowRef.current) {
+        scheduleNextAutoTurn(2500);
       }
     } catch (err: any) {
       console.warn("AI Turn error:", err);
-    } finally {
       setIsAiResponding(false);
       isAiRespondingRef.current = false;
+      if (autoFlowRef.current) {
+        scheduleNextAutoTurn(3000);
+      }
     }
   };
+
+  // Declarative idle Auto-Flow watchdog so peers never get stuck silent
+  const isTimeUp = remainingSeconds <= 2;
+  useEffect(() => {
+    if (
+      loading ||
+      evaluating ||
+      !autoFlow ||
+      isSpeaking ||
+      activeSpeakerId !== null ||
+      speakingMessageKey !== null ||
+      isAiResponding ||
+      isRecording ||
+      audioBlocked ||
+      userInput.trim() !== "" ||
+      messages.length === 0 ||
+      isTimeUp
+    ) {
+      return;
+    }
+
+    const idleTimer = setTimeout(() => {
+      if (
+        autoFlowRef.current &&
+        !isSpeakingRef.current &&
+        !isAiRespondingRef.current &&
+        !isRecordingRef.current &&
+        !evaluatingRef.current &&
+        userInputRef.current.trim() === "" &&
+        remainingSecondsRef.current > 2
+      ) {
+        handleLetAiSpeak();
+      }
+    }, isMuted ? 4500 : 1800);
+
+    return () => clearTimeout(idleTimer);
+  }, [
+    loading,
+    evaluating,
+    autoFlow,
+    isSpeaking,
+    activeSpeakerId,
+    speakingMessageKey,
+    isAiResponding,
+    isRecording,
+    audioBlocked,
+    userInput,
+    messages.length,
+    isMuted,
+    isTimeUp,
+  ]);
 
   // End Discussion & Run Evaluation
   const handleEndDiscussion = async () => {
