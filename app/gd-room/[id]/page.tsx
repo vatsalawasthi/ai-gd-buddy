@@ -42,11 +42,68 @@ export default function GDRoomPage() {
 
   // Audio / Speech State
   const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [ttsSupported, setTtsSupported] = useState(true);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [speakingMessageKey, setSpeakingMessageKey] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [speechSupported, setSpeechSupported] = useState(true);
   const [userInput, setUserInput] = useState("");
   const recognitionRef = useRef<any>(null);
   const transcriptEndRef = useRef<HTMLDivElement>(null);
+  const isMutedRef = useRef(false);
+  const volumeRef = useRef(1);
+  const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
+  const speechSessionRef = useRef(0);
+  const speechTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoplayWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSpeechRef = useRef<{ text: string; speakerId?: string; messageKey?: string } | null>(null);
+
+  // Sync audio refs & persist volume
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    volumeRef.current = volume;
+    if (typeof window !== "undefined") {
+      localStorage.setItem("ai-gd-volume", String(volume));
+    }
+  }, [volume]);
+
+  // Load saved volume & browser TTS voices
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+
+    const savedVol = localStorage.getItem("ai-gd-volume");
+    if (savedVol !== null) {
+      const parsed = parseFloat(savedVol);
+      if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 1) {
+        setVolume(parsed);
+        volumeRef.current = parsed;
+      }
+    }
+
+    if (!("speechSynthesis" in window)) {
+      setTtsSupported(false);
+      return;
+    }
+
+    const loadVoices = () => {
+      const list = window.speechSynthesis.getVoices();
+      if (list && list.length > 0) {
+        voicesRef.current = list;
+      }
+    };
+
+    loadVoices();
+    window.speechSynthesis.addEventListener("voiceschanged", loadVoices);
+
+    return () => {
+      window.speechSynthesis.removeEventListener("voiceschanged", loadVoices);
+      stopSpeaking();
+    };
+  }, []);
 
   // Initial Load: Fetch Session & Messages
   useEffect(() => {
@@ -85,11 +142,18 @@ export default function GDRoomPage() {
         setRemainingSeconds(rem);
         setIsTimerRunning(true);
 
-        // Highlight first speaker if any
+        // Highlight & read out latest AI message if any
         if (data.messages?.length > 0) {
-          const lastMsg = data.messages[data.messages.length - 1];
-          setActiveSpeakerId(lastMsg.speakerId);
-          speakText(lastMsg.message);
+          const lastIdx = data.messages.length - 1;
+          const lastMsg = data.messages[lastIdx];
+          if (lastMsg.speakerType === "ai") {
+            speakText(
+              lastMsg.message,
+              lastMsg.speakerId,
+              lastMsg._id || String(lastIdx),
+              false
+            );
+          }
         }
       } catch (err: any) {
         setError(err.message || "Failed to initialize discussion room");
@@ -164,26 +228,245 @@ export default function GDRoomPage() {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  const clearSpeechTimers = () => {
+    if (speechTimeoutRef.current) {
+      clearTimeout(speechTimeoutRef.current);
+      speechTimeoutRef.current = null;
+    }
+    if (autoplayWatchdogRef.current) {
+      clearTimeout(autoplayWatchdogRef.current);
+      autoplayWatchdogRef.current = null;
+    }
+  };
+
+  const stopSpeaking = () => {
+    speechSessionRef.current += 1;
+    clearSpeechTimers();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore browser speech cancel errors
+      }
+    }
+    setActiveSpeakerId(null);
+    setSpeakingMessageKey(null);
+  };
+
+  const splitIntoSpeechChunks = (text: string): string[] => {
+    const cleaned = text.replace(/\s+/g, " ").trim();
+    if (!cleaned) return [];
+    const sentences = cleaned.match(/[^.!?]+[.!?]+(?:\s|$)|[^.!?]+$/g) || [cleaned];
+    const chunks: string[] = [];
+    let current = "";
+    for (const sentence of sentences) {
+      const s = sentence.trim();
+      if (!s) continue;
+      if ((current + " " + s).trim().length > 180 && current) {
+        chunks.push(current.trim());
+        current = s;
+      } else {
+        current = (current ? current + " " : "") + s;
+      }
+    }
+    if (current.trim()) chunks.push(current.trim());
+    return chunks.length > 0 ? chunks : [cleaned];
+  };
+
+  const pickVoiceForSpeaker = (speakerId?: string): { voice: SpeechSynthesisVoice | null; pitch: number } => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return { voice: null, pitch: 1.0 };
+    }
+    if (voicesRef.current.length === 0) {
+      voicesRef.current = window.speechSynthesis.getVoices() || [];
+    }
+    const allVoices = voicesRef.current;
+    const englishVoices = allVoices.filter((v) =>
+      v.lang?.toLowerCase().startsWith("en")
+    );
+    const pool = englishVoices.length > 0 ? englishVoices : allVoices;
+    if (pool.length === 0) {
+      return { voice: null, pitch: 1.0 };
+    }
+
+    // Prefer natural / local voices for reliability, then distribute across speakers
+    const ranked = [...pool].sort((a, b) => {
+      const aScore = (a.lang === "en-IN" ? 3 : a.lang === "en-US" || a.lang === "en-GB" ? 2 : 1) + (a.localService ? 2 : 0);
+      const bScore = (b.lang === "en-IN" ? 3 : b.lang === "en-US" || b.lang === "en-GB" ? 2 : 1) + (b.localService ? 2 : 0);
+      return bScore - aScore;
+    });
+
+    const hash = (speakerId || "default")
+      .split("")
+      .reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    const voice = ranked[hash % Math.min(ranked.length, 4)];
+    const pitches = [0.96, 1.0, 1.04];
+    return { voice, pitch: pitches[hash % pitches.length] };
+  };
+
   // Text-to-Speech Helper
-  const speakText = (text: string) => {
-    if (isMuted || typeof window === "undefined" || !("speechSynthesis" in window)) {
+  const speakText = (
+    text: string,
+    speakerId?: string,
+    messageKey?: string,
+    fromUserGesture = true
+  ) => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      setTtsSupported(false);
       return;
     }
 
-    try {
-      window.speechSynthesis.cancel(); // Stop any pending utterance
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = 1.0;
-      utterance.pitch = 1.0;
-      utterance.lang = "en-US";
+    if (isMutedRef.current || volumeRef.current <= 0) {
+      pendingSpeechRef.current = { text, speakerId, messageKey };
+      setActiveSpeakerId(null);
+      setSpeakingMessageKey(null);
+      return;
+    }
 
-      utterance.onend = () => {
-        setActiveSpeakerId(null);
+    const chunks = splitIntoSpeechChunks(text);
+    if (chunks.length === 0) return;
+
+    const currentSession = ++speechSessionRef.current;
+    clearSpeechTimers();
+
+    const wasActive =
+      window.speechSynthesis.speaking || window.speechSynthesis.pending;
+    if (wasActive) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Ignore cancel errors
+      }
+    }
+
+    const startPlayback = () => {
+      if (speechSessionRef.current !== currentSession || isMutedRef.current) {
+        return;
+      }
+
+      try {
+        window.speechSynthesis.resume();
+      } catch {
+        // Ignore resume errors
+      }
+
+      const { voice, pitch } = pickVoiceForSpeaker(speakerId);
+      let chunkIndex = 0;
+      let started = false;
+
+      if (speakerId) setActiveSpeakerId(speakerId);
+      if (messageKey) setSpeakingMessageKey(messageKey);
+
+      const speakNextChunk = () => {
+        if (
+          speechSessionRef.current !== currentSession ||
+          isMutedRef.current ||
+          volumeRef.current <= 0
+        ) {
+          return;
+        }
+
+        if (chunkIndex >= chunks.length) {
+          pendingSpeechRef.current = null;
+          setActiveSpeakerId(null);
+          setSpeakingMessageKey(null);
+          return;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
+        utterance.volume = Math.max(0, Math.min(1, volumeRef.current));
+        utterance.rate = 1.0;
+        utterance.pitch = pitch;
+        utterance.lang = voice?.lang || "en-US";
+        if (voice) {
+          utterance.voice = voice;
+        }
+
+        utterance.onstart = () => {
+          if (speechSessionRef.current !== currentSession) return;
+          started = true;
+          pendingSpeechRef.current = null;
+          setAudioBlocked(false);
+          if (speakerId) setActiveSpeakerId(speakerId);
+          if (messageKey) setSpeakingMessageKey(messageKey);
+        };
+
+        utterance.onend = () => {
+          if (speechSessionRef.current !== currentSession) return;
+          chunkIndex += 1;
+          speakNextChunk();
+        };
+
+        utterance.onerror = (event: any) => {
+          if (speechSessionRef.current !== currentSession) return;
+          const errCode = event?.error;
+          if (errCode === "not-allowed" || (!started && !fromUserGesture)) {
+            pendingSpeechRef.current = { text, speakerId, messageKey };
+            setAudioBlocked(true);
+            setActiveSpeakerId(null);
+            setSpeakingMessageKey(null);
+            return;
+          }
+          if (errCode === "interrupted" || errCode === "canceled") {
+            return;
+          }
+          console.warn("[TTS SpeechSynthesis Error]:", errCode || event);
+          setActiveSpeakerId(null);
+          setSpeakingMessageKey(null);
+        };
+
+        window.speechSynthesis.speak(utterance);
       };
 
-      window.speechSynthesis.speak(utterance);
-    } catch (e) {
-      console.warn("[TTS SpeechSynthesis Error]:", e);
+      speakNextChunk();
+
+      // Catch browsers that silently ignore speechSynthesis.speak() before user gesture
+      if (!fromUserGesture) {
+        autoplayWatchdogRef.current = setTimeout(() => {
+          if (
+            speechSessionRef.current === currentSession &&
+            !started &&
+            !window.speechSynthesis.speaking &&
+            !window.speechSynthesis.pending
+          ) {
+            pendingSpeechRef.current = { text, speakerId, messageKey };
+            setAudioBlocked(true);
+            setActiveSpeakerId(null);
+            setSpeakingMessageKey(null);
+          }
+        }, 700);
+      }
+    };
+
+    if (wasActive) {
+      speechTimeoutRef.current = setTimeout(startPlayback, 60);
+    } else {
+      startPlayback();
+    }
+  };
+
+  const handleEnableAudio = () => {
+    setAudioBlocked(false);
+    if (isMuted) {
+      setIsMuted(false);
+      isMutedRef.current = false;
+    }
+    if (volumeRef.current <= 0) {
+      setVolume(1);
+      volumeRef.current = 1;
+    }
+
+    if (pendingSpeechRef.current) {
+      const pending = pendingSpeechRef.current;
+      speakText(pending.text, pending.speakerId, pending.messageKey, true);
+      return;
+    }
+
+    const lastAiIdx = [...messages].reverse().findIndex((m) => m.speakerType === "ai");
+    if (lastAiIdx !== -1) {
+      const actualIdx = messages.length - 1 - lastAiIdx;
+      const msg = messages[actualIdx];
+      speakText(msg.message, msg.speakerId, msg._id || String(actualIdx), true);
     }
   };
 
@@ -261,8 +544,12 @@ export default function GDRoomPage() {
         });
 
         // Set active speaker to the responding AI and read out their speech
-        setActiveSpeakerId(data.aiMessage.speakerId);
-        speakText(data.aiMessage.message);
+        speakText(
+          data.aiMessage.message,
+          data.aiMessage.speakerId,
+          data.aiMessage._id || "ai-" + Date.now(),
+          true
+        );
       }
     } catch (err: any) {
       setError(err.message || "Failed to process turn");
@@ -287,8 +574,12 @@ export default function GDRoomPage() {
       const data = await res.json();
       if (data.aiMessage) {
         setMessages((prev) => [...prev, data.aiMessage]);
-        setActiveSpeakerId(data.aiMessage.speakerId);
-        speakText(data.aiMessage.message);
+        speakText(
+          data.aiMessage.message,
+          data.aiMessage.speakerId,
+          data.aiMessage._id || "ai-" + Date.now(),
+          true
+        );
       }
     } catch (err: any) {
       console.warn("AI Turn error:", err);
@@ -304,9 +595,7 @@ export default function GDRoomPage() {
       recognitionRef.current.stop();
       setIsRecording(false);
     }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
+    stopSpeaking();
 
     setEvaluating(true);
 
@@ -383,25 +672,73 @@ export default function GDRoomPage() {
         </div>
 
         {/* Timer & Controls */}
-        <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
-          {/* Audio toggle */}
-          <button
-            onClick={() => {
-              setIsMuted(!isMuted);
-              if (!isMuted && typeof window !== "undefined") {
-                window.speechSynthesis.cancel();
-              }
-            }}
-            title={isMuted ? "Unmute AI Voices" : "Mute AI Voices"}
-            className={`p-2.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 transition-colors ${
-              isMuted
-                ? "bg-rose-950/40 border-rose-800 text-rose-400"
-                : "bg-slate-800/80 border-slate-700 text-slate-300 hover:text-white"
-            }`}
-          >
-            {isMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4 text-electric-400" />}
-            <span className="hidden sm:inline">{isMuted ? "Muted" : "Voice On"}</span>
-          </button>
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3 w-full md:w-auto justify-between md:justify-end">
+          {/* Audio toggle & volume slider */}
+          <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-800/80 border border-slate-700">
+            <button
+              type="button"
+              onClick={() => {
+                const nextMuted = !isMuted;
+                setIsMuted(nextMuted);
+                isMutedRef.current = nextMuted;
+                if (nextMuted) {
+                  stopSpeaking();
+                } else {
+                  if (volumeRef.current <= 0) {
+                    setVolume(1);
+                    volumeRef.current = 1;
+                  }
+                  setAudioBlocked(false);
+                  if (pendingSpeechRef.current) {
+                    const p = pendingSpeechRef.current;
+                    speakText(p.text, p.speakerId, p.messageKey, true);
+                  }
+                }
+              }}
+              title={isMuted ? "Unmute AI Voices" : "Mute AI Voices"}
+              className={`p-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                isMuted || volume === 0
+                  ? "bg-rose-950/60 text-rose-400"
+                  : "text-slate-200 hover:text-white"
+              }`}
+            >
+              {isMuted || volume === 0 ? (
+                <VolumeX className="w-4 h-4" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-electric-400" />
+              )}
+              <span className="hidden sm:inline">
+                {isMuted || volume === 0 ? "Muted" : "Voice On"}
+              </span>
+            </button>
+
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={isMuted ? 0 : Math.round(volume * 100)}
+              aria-label="AI Voice Volume"
+              title={`Volume: ${isMuted ? 0 : Math.round(volume * 100)}%`}
+              onChange={(e) => {
+                const nextVol = Number(e.target.value) / 100;
+                setVolume(nextVol);
+                volumeRef.current = nextVol;
+                if (nextVol === 0) {
+                  setIsMuted(true);
+                  isMutedRef.current = true;
+                  stopSpeaking();
+                } else if (isMutedRef.current) {
+                  setIsMuted(false);
+                  isMutedRef.current = false;
+                }
+              }}
+              className="w-16 sm:w-20 accent-blue-400 cursor-pointer h-1.5"
+            />
+            <span className="text-[10px] font-mono text-slate-400 w-8 text-right">
+              {isMuted ? "0%" : `${Math.round(volume * 100)}%`}
+            </span>
+          </div>
 
           {/* Countdown Clock */}
           <div className="flex items-center gap-2 px-3.5 py-2 rounded-xl bg-navy-950 border border-slate-800 font-mono text-sm">
@@ -421,6 +758,33 @@ export default function GDRoomPage() {
           </button>
         </div>
       </div>
+
+      {audioBlocked && !isMuted && ttsSupported && (
+        <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Volume2 className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>
+              Your browser paused automatic voice playback until you interact with the room.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={handleEnableAudio}
+            className="px-3.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs shrink-0 transition-colors"
+          >
+            Enable &amp; Play AI Voice
+          </button>
+        </div>
+      )}
+
+      {!ttsSupported && (
+        <div className="p-3.5 rounded-xl bg-slate-800/70 border border-slate-700 text-slate-300 text-xs flex items-center gap-2">
+          <VolumeX className="w-4 h-4 text-slate-400 shrink-0" />
+          <span>
+            Text-to-Speech voice synthesis is not supported by this browser. You can still follow the live discussion transcript below.
+          </span>
+        </div>
+      )}
 
       {error && (
         <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-400 text-xs flex items-center gap-2">
@@ -574,9 +938,11 @@ export default function GDRoomPage() {
           <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4">
             {messages.map((m, idx) => {
               const isUser = m.speakerType === "user";
+              const msgKey = m._id || String(idx);
+              const isPlayingThis = speakingMessageKey === msgKey;
               return (
                 <div
-                  key={m._id || idx}
+                  key={msgKey}
                   className={`flex gap-3 max-w-[85%] ${
                     isUser ? "ml-auto flex-row-reverse" : "mr-auto"
                   }`}
@@ -604,6 +970,36 @@ export default function GDRoomPage() {
                           minute: "2-digit",
                         })}
                       </span>
+                      {!isUser && ttsSupported && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (isPlayingThis) {
+                              stopSpeaking();
+                              return;
+                            }
+                            if (isMuted) {
+                              setIsMuted(false);
+                              isMutedRef.current = false;
+                            }
+                            if (volumeRef.current <= 0) {
+                              setVolume(1);
+                              volumeRef.current = 1;
+                            }
+                            setAudioBlocked(false);
+                            speakText(m.message, m.speakerId, msgKey, true);
+                          }}
+                          title={isPlayingThis ? "Stop voice playback" : "Listen to this response"}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold transition-colors ${
+                            isPlayingThis
+                              ? "bg-electric-500/20 text-electric-300 border border-electric-500/40"
+                              : "bg-slate-800/80 text-slate-400 hover:text-white border border-slate-700/70"
+                          }`}
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          <span>{isPlayingThis ? "Playing..." : "Listen"}</span>
+                        </button>
+                      )}
                     </div>
 
                     <div
