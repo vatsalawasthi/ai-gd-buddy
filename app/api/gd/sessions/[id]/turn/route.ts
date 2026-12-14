@@ -17,6 +17,7 @@ export async function POST(
     }
 
     const { userMessage, remainingSeconds = 300, isClosing = false } = await req.json();
+    const forceAiSpeaker = !userMessage || !userMessage.trim();
 
     const db = await safeConnectToDatabase();
 
@@ -53,7 +54,8 @@ export async function POST(
             session.aiParticipants,
             existingMessages as any,
             remainingSeconds,
-            session.duration * 60
+            session.duration * 60,
+            forceAiSpeaker
           );
 
           let newAiMessage = null;
@@ -126,7 +128,8 @@ export async function POST(
       memSession.aiParticipants,
       existingList,
       remainingSeconds,
-      memSession.duration * 60
+      memSession.duration * 60,
+      forceAiSpeaker
     );
 
     let newAiMessage: any = null;

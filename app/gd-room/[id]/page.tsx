@@ -43,6 +43,7 @@ export default function GDRoomPage() {
   // Audio / Speech State
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
+  const [autoFlow, setAutoFlow] = useState(true);
   const [ttsSupported, setTtsSupported] = useState(true);
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [speakingMessageKey, setSpeakingMessageKey] = useState<string | null>(null);
@@ -53,21 +54,56 @@ export default function GDRoomPage() {
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const isMutedRef = useRef(false);
   const volumeRef = useRef(1);
+  const autoFlowRef = useRef(true);
+  const isRecordingRef = useRef(false);
+  const isAiRespondingRef = useRef(false);
+  const userInputRef = useRef("");
+  const remainingSecondsRef = useRef(600);
+  const evaluatingRef = useRef(false);
   const voicesRef = useRef<SpeechSynthesisVoice[]>([]);
   const activeUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const activeAudioRef = useRef<HTMLAudioElement | null>(null);
   const speechSessionRef = useRef(0);
   const speechTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const autoplayWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingSpeechRef = useRef<{ text: string; speakerId?: string; messageKey?: string } | null>(null);
+  const autoTurnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingSpeechRef = useRef<{ text: string; speakerId?: string; messageKey?: string; autoAdvanceAfter?: boolean } | null>(null);
 
-  // Sync audio refs & persist volume
+  // Sync audio & discussion state refs
   useEffect(() => {
     isMutedRef.current = isMuted;
     if (activeAudioRef.current) {
       activeAudioRef.current.volume = isMuted ? 0 : volumeRef.current;
     }
   }, [isMuted]);
+
+  useEffect(() => {
+    autoFlowRef.current = autoFlow;
+  }, [autoFlow]);
+
+  useEffect(() => {
+    isRecordingRef.current = isRecording;
+  }, [isRecording]);
+
+  useEffect(() => {
+    isAiRespondingRef.current = isAiResponding;
+  }, [isAiResponding]);
+
+  useEffect(() => {
+    userInputRef.current = userInput;
+    if (userInput.trim() && autoTurnTimerRef.current) {
+      clearTimeout(autoTurnTimerRef.current);
+      autoTurnTimerRef.current = null;
+    }
+  }, [userInput]);
+
+  useEffect(() => {
+    remainingSecondsRef.current = remainingSeconds;
+  }, [remainingSeconds]);
+
+  useEffect(() => {
+    evaluatingRef.current = evaluating;
+  }, [evaluating]);
 
   useEffect(() => {
     volumeRef.current = volume;
@@ -166,7 +202,8 @@ export default function GDRoomPage() {
               lastMsg.message,
               lastMsg.speakerId,
               lastMsg._id || String(lastIdx),
-              false
+              false,
+              true
             );
           }
         }
@@ -243,6 +280,13 @@ export default function GDRoomPage() {
     transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  const clearAutoTurnTimer = () => {
+    if (autoTurnTimerRef.current) {
+      clearTimeout(autoTurnTimerRef.current);
+      autoTurnTimerRef.current = null;
+    }
+  };
+
   const clearSpeechTimers = () => {
     if (speechTimeoutRef.current) {
       clearTimeout(speechTimeoutRef.current);
@@ -254,9 +298,39 @@ export default function GDRoomPage() {
     }
   };
 
+  const scheduleNextAutoTurn = (delayMs = 1500) => {
+    clearAutoTurnTimer();
+    if (
+      !autoFlowRef.current ||
+      isRecordingRef.current ||
+      isAiRespondingRef.current ||
+      evaluatingRef.current ||
+      userInputRef.current.trim() !== "" ||
+      remainingSecondsRef.current <= 2
+    ) {
+      return;
+    }
+
+    autoTurnTimerRef.current = setTimeout(() => {
+      autoTurnTimerRef.current = null;
+      if (
+        !autoFlowRef.current ||
+        isRecordingRef.current ||
+        isAiRespondingRef.current ||
+        evaluatingRef.current ||
+        userInputRef.current.trim() !== "" ||
+        remainingSecondsRef.current <= 2
+      ) {
+        return;
+      }
+      handleLetAiSpeak();
+    }, delayMs);
+  };
+
   const stopSpeaking = () => {
     speechSessionRef.current += 1;
     clearSpeechTimers();
+    clearAutoTurnTimer();
     if (activeAudioRef.current) {
       try {
         activeAudioRef.current.onended = null;
@@ -339,7 +413,8 @@ export default function GDRoomPage() {
     text: string,
     speakerId?: string,
     messageKey?: string,
-    fromUserGesture = true
+    fromUserGesture = true,
+    autoAdvanceAfter = false
   ) => {
     if (typeof window === "undefined") return;
 
@@ -347,13 +422,19 @@ export default function GDRoomPage() {
     const hasSpeechSynth = "speechSynthesis" in window;
     if (!hasHtmlAudio && !hasSpeechSynth) {
       setTtsSupported(false);
+      if (autoAdvanceAfter) {
+        scheduleNextAutoTurn(5000);
+      }
       return;
     }
 
     if (isMutedRef.current || volumeRef.current <= 0) {
-      pendingSpeechRef.current = { text, speakerId, messageKey };
+      pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
       setActiveSpeakerId(null);
       setSpeakingMessageKey(null);
+      if (autoAdvanceAfter) {
+        scheduleNextAutoTurn(5000);
+      }
       return;
     }
 
@@ -362,6 +443,7 @@ export default function GDRoomPage() {
 
     const currentSession = ++speechSessionRef.current;
     clearSpeechTimers();
+    clearAutoTurnTimer();
 
     if (activeAudioRef.current) {
       try {
@@ -422,6 +504,9 @@ export default function GDRoomPage() {
           pendingSpeechRef.current = null;
           setActiveSpeakerId(null);
           setSpeakingMessageKey(null);
+          if (autoAdvanceAfter) {
+            scheduleNextAutoTurn(1400);
+          }
           return;
         }
 
@@ -454,7 +539,7 @@ export default function GDRoomPage() {
           if (speechSessionRef.current !== currentSession) return;
           const errCode = event?.error;
           if (errCode === "not-allowed" || (!started && !fromUserGesture)) {
-            pendingSpeechRef.current = { text, speakerId, messageKey };
+            pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
             setActiveSpeakerId(null);
             setSpeakingMessageKey(null);
@@ -481,7 +566,7 @@ export default function GDRoomPage() {
             !window.speechSynthesis.speaking &&
             !window.speechSynthesis.pending
           ) {
-            pendingSpeechRef.current = { text, speakerId, messageKey };
+            pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
             setActiveSpeakerId(null);
             setSpeakingMessageKey(null);
@@ -512,6 +597,9 @@ export default function GDRoomPage() {
           pendingSpeechRef.current = null;
           setActiveSpeakerId(null);
           setSpeakingMessageKey(null);
+          if (autoAdvanceAfter) {
+            scheduleNextAutoTurn(1400);
+          }
           return;
         }
 
@@ -550,7 +638,7 @@ export default function GDRoomPage() {
           if (speechSessionRef.current !== currentSession) return;
           activeAudioRef.current = null;
           if (err?.name === "NotAllowedError") {
-            pendingSpeechRef.current = { text, speakerId, messageKey };
+            pendingSpeechRef.current = { text, speakerId, messageKey, autoAdvanceAfter };
             setAudioBlocked(true);
             setActiveSpeakerId(null);
             setSpeakingMessageKey(null);
@@ -583,7 +671,13 @@ export default function GDRoomPage() {
 
     if (pendingSpeechRef.current) {
       const pending = pendingSpeechRef.current;
-      speakText(pending.text, pending.speakerId, pending.messageKey, true);
+      speakText(
+        pending.text,
+        pending.speakerId,
+        pending.messageKey,
+        true,
+        pending.autoAdvanceAfter ?? true
+      );
       return;
     }
 
@@ -591,7 +685,7 @@ export default function GDRoomPage() {
     if (lastAiIdx !== -1) {
       const actualIdx = messages.length - 1 - lastAiIdx;
       const msg = messages[actualIdx];
-      speakText(msg.message, msg.speakerId, msg._id || String(actualIdx), true);
+      speakText(msg.message, msg.speakerId, msg._id || String(actualIdx), true, true);
     }
   };
 
@@ -605,10 +699,14 @@ export default function GDRoomPage() {
     if (isRecording) {
       recognitionRef.current.stop();
       setIsRecording(false);
+      isRecordingRef.current = false;
     } else {
       try {
+        // Yield floor cleanly so AI voice stops talking over user's microphone
+        stopSpeaking();
         recognitionRef.current.start();
         setIsRecording(true);
+        isRecordingRef.current = true;
       } catch (err) {
         console.warn("Could not start recognition:", err);
       }
@@ -620,13 +718,17 @@ export default function GDRoomPage() {
     const message = textToSend !== undefined ? textToSend : userInput;
     if (!message || !message.trim()) return;
 
+    clearAutoTurnTimer();
     if (isRecording && recognitionRef.current) {
       recognitionRef.current.stop();
       setIsRecording(false);
+      isRecordingRef.current = false;
     }
 
     setUserInput("");
+    userInputRef.current = "";
     setIsAiResponding(true);
+    isAiRespondingRef.current = true;
 
     // Optimistically show user message
     const tempUserMsg = {
@@ -650,7 +752,7 @@ export default function GDRoomPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userMessage: message.trim(),
-          remainingSeconds,
+          remainingSeconds: remainingSecondsRef.current,
         }),
       });
 
@@ -673,6 +775,7 @@ export default function GDRoomPage() {
           data.aiMessage.message,
           data.aiMessage.speakerId,
           data.aiMessage._id || "ai-" + Date.now(),
+          true,
           true
         );
       }
@@ -680,19 +783,23 @@ export default function GDRoomPage() {
       setError(err.message || "Failed to process turn");
     } finally {
       setIsAiResponding(false);
+      isAiRespondingRef.current = false;
     }
   };
 
   // Let Next AI Speak (e.g. User is listening)
   const handleLetAiSpeak = async () => {
+    if (isAiRespondingRef.current || evaluatingRef.current) return;
+    clearAutoTurnTimer();
     setIsAiResponding(true);
+    isAiRespondingRef.current = true;
     try {
       const res = await fetch(`/api/gd/sessions/${sessionId}/turn`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           userMessage: "",
-          remainingSeconds,
+          remainingSeconds: remainingSecondsRef.current,
         }),
       });
 
@@ -703,6 +810,7 @@ export default function GDRoomPage() {
           data.aiMessage.message,
           data.aiMessage.speakerId,
           data.aiMessage._id || "ai-" + Date.now(),
+          true,
           true
         );
       }
@@ -710,6 +818,7 @@ export default function GDRoomPage() {
       console.warn("AI Turn error:", err);
     } finally {
       setIsAiResponding(false);
+      isAiRespondingRef.current = false;
     }
   };
 
@@ -816,7 +925,15 @@ export default function GDRoomPage() {
                   setAudioBlocked(false);
                   if (pendingSpeechRef.current) {
                     const p = pendingSpeechRef.current;
-                    speakText(p.text, p.speakerId, p.messageKey, true);
+                    speakText(
+                      p.text,
+                      p.speakerId,
+                      p.messageKey,
+                      true,
+                      p.autoAdvanceAfter ?? true
+                    );
+                  } else if (autoFlowRef.current && !isAiRespondingRef.current) {
+                    scheduleNextAutoTurn(800);
                   }
                 }
               }}
@@ -1044,19 +1161,47 @@ export default function GDRoomPage() {
         {/* Right Side: Live Discussion Transcript & Interactive Microphone Console */}
         <div className="lg:col-span-8 flex flex-col h-[650px] rounded-2xl bg-navy-900/90 border border-slate-800 shadow-xl overflow-hidden backdrop-blur-xl">
           {/* Transcript Header */}
-          <div className="p-4 border-b border-slate-800 flex items-center justify-between text-xs">
+          <div className="p-4 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 font-bold text-white">
               <MessageSquare className="w-4 h-4 text-electric-400" />
               <span>Live Discussion Transcript</span>
               <span className="text-slate-500 font-normal">({messages.length} contributions)</span>
             </div>
-            <button
-              onClick={handleLetAiSpeak}
-              disabled={isAiResponding}
-              className="text-xs text-electric-400 hover:text-electric-300 font-medium px-2.5 py-1 rounded-lg bg-electric-500/10 border border-electric-500/20 disabled:opacity-50 transition-colors"
-            >
-              Let next peer speak &rarr;
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !autoFlow;
+                  setAutoFlow(next);
+                  autoFlowRef.current = next;
+                  if (!next) {
+                    clearAutoTurnTimer();
+                  } else if (!activeSpeakerId && !isAiRespondingRef.current) {
+                    scheduleNextAutoTurn(600);
+                  }
+                }}
+                title={autoFlow ? "Pause automatic peer turns" : "Resume automatic peer turns"}
+                className={`flex items-center gap-1.5 text-[11px] font-semibold px-2.5 py-1 rounded-lg border transition-colors ${
+                  autoFlow
+                    ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                    : "bg-slate-800 border-slate-700 text-slate-400 hover:text-white"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    autoFlow ? "bg-emerald-400 animate-pulse" : "bg-slate-500"
+                  }`}
+                />
+                <span>{autoFlow ? "Auto-Flow: ON" : "Auto-Flow: Paused"}</span>
+              </button>
+              <button
+                onClick={handleLetAiSpeak}
+                disabled={isAiResponding}
+                className="text-xs text-electric-400 hover:text-electric-300 font-medium px-2.5 py-1 rounded-lg bg-electric-500/10 border border-electric-500/20 disabled:opacity-50 transition-colors"
+              >
+                Let next peer speak &rarr;
+              </button>
+            </div>
           </div>
 
           {/* Messages Scroll Area */}

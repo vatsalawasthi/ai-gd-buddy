@@ -13,7 +13,8 @@ export function decideNextSpeaker(
   aiParticipants: IAIParticipant[],
   messages: IGDMessage[],
   remainingSeconds: number,
-  totalSeconds: number
+  totalSeconds: number,
+  forceAiSpeaker: boolean = false
 ): TurnDecision {
   // Opening turn: if no messages yet, moderator or the Confident Initiator kicks off
   if (messages.length === 0) {
@@ -58,10 +59,9 @@ export function decideNextSpeaker(
     };
   }
 
-  // If last 2 messages were from AI, give the user the floor or pick another AI to bridge
+  // If last 2 messages were from AI and AI wasn't explicitly forced, give the user the floor or pick another AI
   const lastTwoSpeakers = messages.slice(-2).map((m) => m.speakerType);
-  if (lastTwoSpeakers.every((s) => s === "ai")) {
-    // 50% chance to invite the user to speak, 50% chance another AI adds a point
+  if (!forceAiSpeaker && lastTwoSpeakers.length === 2 && lastTwoSpeakers.every((s) => s === "ai")) {
     const userSpokeRecently = messages.slice(-4).some((m) => m.speakerType === "user");
     if (!userSpokeRecently || Math.random() > 0.4) {
       return {
@@ -74,10 +74,16 @@ export function decideNextSpeaker(
     }
   }
 
-  // Otherwise pick an AI who hasn't spoken in the last 2 turns
+  // Pick an AI who hasn't spoken in the last 2 turns (never repeat the immediate previous speaker)
   const recentAiIds = messages.slice(-2).map((m) => m.speakerId);
   const eligible = aiParticipants.filter((p) => !recentAiIds.includes(p.id));
-  const selected = eligible.length > 0 ? eligible[0] : aiParticipants[0];
+  const nonRepeat = aiParticipants.filter((p) => p.id !== lastMessage.speakerId);
+  const selected =
+    eligible.length > 0
+      ? eligible[0]
+      : nonRepeat.length > 0
+      ? nonRepeat[Math.floor(Math.random() * nonRepeat.length)]
+      : aiParticipants[0];
 
   return {
     nextSpeaker: selected,
