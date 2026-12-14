@@ -54,9 +54,17 @@ export default function GDRoomPage() {
   const [audioBlocked, setAudioBlocked] = useState(false);
   const [speakingMessageKey, setSpeakingMessageKey] = useState<string | null>(null);
   const [isRecording, setIsRecording] = useState(false);
+  const [isTranscribing, setIsTranscribing] = useState(false);
+  const [recordingMode, setRecordingMode] = useState<"speech" | "audio">("speech");
+  const [interimText, setInterimText] = useState("");
   const [speechSupported, setSpeechSupported] = useState(true);
   const [userInput, setUserInput] = useState("");
   const recognitionRef = useRef<any>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const micTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const interimTextRef = useRef("");
   const transcriptEndRef = useRef<HTMLDivElement>(null);
   const isMutedRef = useRef(false);
   const volumeRef = useRef(1);
@@ -227,45 +235,24 @@ export default function GDRoomPage() {
     initSession();
   }, [sessionId, router]);
 
-  // Setup Web Speech Recognition
+  // Check Speech / Mic Support & Cleanup on Unmount
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      const SpeechRecognition =
-        (window as any).SpeechRecognition ||
-        (window as any).webkitSpeechRecognition;
+    if (typeof window === "undefined") return;
+    const SpeechRecognition =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+    const hasMediaRecorder =
+      typeof navigator !== "undefined" &&
+      Boolean(navigator.mediaDevices?.getUserMedia) &&
+      typeof MediaRecorder !== "undefined";
 
-      if (!SpeechRecognition) {
-        setSpeechSupported(false);
-        return;
-      }
-
-      const recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = "en-IN"; // English (Indian accent optimized for campus GDs)
-
-      recognition.onresult = (event: any) => {
-        let interimTranscript = "";
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            setUserInput((prev) => prev + " " + event.results[i][0].transcript);
-          } else {
-            interimTranscript += event.results[i][0].transcript;
-          }
-        }
-      };
-
-      recognition.onerror = (event: any) => {
-        console.warn("[SpeechRecognition Error]:", event.error);
-        setIsRecording(false);
-      };
-
-      recognition.onend = () => {
-        setIsRecording(false);
-      };
-
-      recognitionRef.current = recognition;
+    if (!SpeechRecognition && !hasMediaRecorder) {
+      setSpeechSupported(false);
     }
+
+    return () => {
+      stopAllMicCapture();
+    };
   }, []);
 
   // Timer Tick
@@ -288,7 +275,7 @@ export default function GDRoomPage() {
 
   // Scroll to bottom when new messages arrive
   useEffect(() => {
-    transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    transcriptEndRef.current?.scrollIntoView({ behavior: "auto" });
   }, [messages]);
 
   const clearAutoTurnTimer = () => {
@@ -786,40 +773,280 @@ export default function GDRoomPage() {
     }
   };
 
-  // Toggle Microphone
-  const toggleMicrophone = () => {
-    if (!recognitionRef.current) {
-      setError("Speech recognition is not supported in this browser. Please type your message.");
+  const stopAllMicCapture = () => {
+    if (micTimerRef.current) {
+      clearTimeout(micTimerRef.current);
+      micTimerRef.current = null;
+    }
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.abort();
+      } catch {
+        // Ignore speech recognition abort errors
+      }
+      recognitionRef.current = null;
+    }
+    if (mediaRecorderRef.current) {
+      try {
+        if (mediaRecorderRef.current.state !== "inactive") {
+          mediaRecorderRef.current.onstop = null;
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // Ignore recorder stop errors
+      }
+      mediaRecorderRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      try {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Ignore track stop errors
+      }
+      mediaStreamRef.current = null;
+    }
+    setIsRecording(false);
+    isRecordingRef.current = false;
+  };
+
+  const startAudioRecorderFallback = async () => {
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      setError("Microphone recording is not supported in this browser. Please type your message.");
+      setIsRecording(false);
+      isRecordingRef.current = false;
       return;
     }
 
-    if (isRecording) {
-      recognitionRef.current.stop();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/webm")
+        ? "audio/webm"
+        : "";
+
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+
+      mediaRecorderRef.current = recorder;
+      setRecordingMode("audio");
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        // Always release mic hardware tracks immediately
+        if (mediaStreamRef.current) {
+          mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+          mediaStreamRef.current = null;
+        }
+        mediaRecorderRef.current = null;
+        setIsRecording(false);
+        isRecordingRef.current = false;
+
+        const blob = new Blob(audioChunksRef.current, {
+          type: mimeType || "audio/webm",
+        });
+        audioChunksRef.current = [];
+
+        if (blob.size < 500) return;
+
+        setIsTranscribing(true);
+        try {
+          const formData = new FormData();
+          formData.append("audio", blob, "speech.webm");
+          const res = await fetch("/api/stt", {
+            method: "POST",
+            body: formData,
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.error || "Could not transcribe audio");
+          }
+          if (data.transcript && data.transcript.trim()) {
+            setUserInput((prev) =>
+              prev.trim()
+                ? `${prev.trim()} ${data.transcript.trim()}`
+                : data.transcript.trim()
+            );
+          }
+        } catch (err: any) {
+          setError(err?.message || "Voice transcription failed. You can type your response.");
+        } finally {
+          setIsTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      isRecordingRef.current = true;
+    } catch (err: any) {
+      console.warn("[MediaRecorder Mic Error]:", err);
       setIsRecording(false);
       isRecordingRef.current = false;
-    } else {
-      try {
-        // Yield floor cleanly so AI voice stops talking over user's microphone
-        stopSpeaking();
-        recognitionRef.current.start();
-        setIsRecording(true);
-        isRecordingRef.current = true;
-      } catch (err) {
-        console.warn("Could not start recognition:", err);
+      if (err?.name === "NotAllowedError") {
+        setError("Microphone access denied. Please allow mic permission in your browser bar.");
+      } else {
+        setError("Could not access microphone. Please check your mic or type your message.");
       }
     }
   };
 
+  const startSpeechRecognition = () => {
+    if (typeof window === "undefined") return;
+    const SpeechRecognition =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      startAudioRecorderFallback();
+      return;
+    }
+
+    try {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = "en-US";
+
+      recognition.onresult = (event: any) => {
+        let finalChunk = "";
+        let interimChunk = "";
+        for (let i = event.resultIndex; i < event.results.length; ++i) {
+          const piece = event.results[i][0]?.transcript || "";
+          if (event.results[i].isFinal) {
+            finalChunk += (finalChunk ? " " : "") + piece.trim();
+          } else {
+            interimChunk += (interimChunk ? " " : "") + piece.trim();
+          }
+        }
+
+        if (finalChunk) {
+          setUserInput((prev) =>
+            prev.trim() ? `${prev.trim()} ${finalChunk}` : finalChunk
+          );
+        }
+        interimTextRef.current = interimChunk;
+        setInterimText(interimChunk);
+      };
+
+      recognition.onerror = (event: any) => {
+        const errCode = event?.error;
+        console.warn("[SpeechRecognition Error]:", errCode);
+
+        if (errCode === "aborted") {
+          return;
+        }
+
+        // Brave & restricted browsers block cloud SpeechRecognition with 'network' or 'service-not-allowed'
+        if (errCode === "network" || errCode === "service-not-allowed") {
+          try {
+            recognition.onresult = null;
+            recognition.onerror = null;
+            recognition.onend = null;
+            recognition.abort();
+          } catch {
+            // Ignore abort errors
+          }
+          recognitionRef.current = null;
+          startAudioRecorderFallback();
+          return;
+        }
+
+        if (errCode === "not-allowed") {
+          setError("Microphone permission denied. Please allow mic access in your browser.");
+        } else if (errCode === "audio-capture") {
+          setError("No microphone found. Please plug in a mic or type your message.");
+        }
+
+        setIsRecording(false);
+        isRecordingRef.current = false;
+      };
+
+      recognition.onend = () => {
+        if (interimTextRef.current.trim()) {
+          const leftover = interimTextRef.current.trim();
+          setUserInput((prev) => (prev.trim() ? `${prev.trim()} ${leftover}` : leftover));
+        }
+        interimTextRef.current = "";
+        setInterimText("");
+        recognitionRef.current = null;
+        setIsRecording(false);
+        isRecordingRef.current = false;
+      };
+
+      recognitionRef.current = recognition;
+      setRecordingMode("speech");
+      recognition.start();
+      setIsRecording(true);
+      isRecordingRef.current = true;
+    } catch (err) {
+      console.warn("Could not start SpeechRecognition, falling back to audio capture:", err);
+      startAudioRecorderFallback();
+    }
+  };
+
+  // Toggle Microphone
+  const toggleMicrophone = () => {
+    setError("");
+
+    if (isRecordingRef.current) {
+      if (recordingMode === "audio" && mediaRecorderRef.current && mediaRecorderRef.current.state === "recording") {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          stopAllMicCapture();
+        }
+        return;
+      }
+
+      if (interimTextRef.current.trim()) {
+        const leftover = interimTextRef.current.trim();
+        setUserInput((prev) => (prev.trim() ? `${prev.trim()} ${leftover}` : leftover));
+      }
+      interimTextRef.current = "";
+      setInterimText("");
+      stopAllMicCapture();
+      return;
+    }
+
+    // Yield floor first, then pause briefly (80ms) before opening mic so audio drivers never freeze
+    stopSpeaking();
+    if (micTimerRef.current) clearTimeout(micTimerRef.current);
+    micTimerRef.current = setTimeout(() => {
+      micTimerRef.current = null;
+      startSpeechRecognition();
+    }, 80);
+  };
+
   // Send Candidate Message & Trigger AI Turn
   const handleSendMessage = async (textToSend?: string) => {
-    const message = textToSend !== undefined ? textToSend : userInput;
-    if (!message || !message.trim()) return;
+    const rawDraft =
+      textToSend !== undefined
+        ? textToSend
+        : [userInput, interimTextRef.current].filter((s) => s && s.trim()).join(" ");
+    const message = rawDraft.trim();
+    if (!message) return;
 
     clearAutoTurnTimer();
-    if (isRecording && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsRecording(false);
-      isRecordingRef.current = false;
+    interimTextRef.current = "";
+    setInterimText("");
+    if (isRecordingRef.current) {
+      stopAllMicCapture();
     }
 
     setUserInput("");
@@ -946,8 +1173,10 @@ export default function GDRoomPage() {
       speakingMessageKey !== null ||
       isAiResponding ||
       isRecording ||
+      isTranscribing ||
       audioBlocked ||
       userInput.trim() !== "" ||
+      interimText.trim() !== "" ||
       messages.length === 0 ||
       isTimeUp
     ) {
@@ -962,6 +1191,7 @@ export default function GDRoomPage() {
         !isRecordingRef.current &&
         !evaluatingRef.current &&
         userInputRef.current.trim() === "" &&
+        interimTextRef.current.trim() === "" &&
         remainingSecondsRef.current > 2
       ) {
         handleLetAiSpeak();
@@ -978,8 +1208,10 @@ export default function GDRoomPage() {
     speakingMessageKey,
     isAiResponding,
     isRecording,
+    isTranscribing,
     audioBlocked,
     userInput,
+    interimText,
     messages.length,
     isMuted,
     isTimeUp,
@@ -988,10 +1220,7 @@ export default function GDRoomPage() {
   // End Discussion & Run Evaluation
   const handleEndDiscussion = async () => {
     setIsTimerRunning(false);
-    if (isRecording && recognitionRef.current) {
-      recognitionRef.current.stop();
-      setIsRecording(false);
-    }
+    stopAllMicCapture();
     stopSpeaking();
 
     setEvaluating(true);
@@ -1489,15 +1718,20 @@ export default function GDRoomPage() {
               <button
                 type="button"
                 onClick={toggleMicrophone}
-                className={`p-3.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-all ${
+                disabled={isTranscribing}
+                className={`p-3.5 rounded-xl font-bold text-xs flex items-center gap-2 transition-colors disabled:opacity-60 ${
                   isRecording
-                    ? "bg-rose-600 text-white ring-4 ring-rose-500/20 animate-pulse"
+                    ? "bg-rose-600 text-white ring-4 ring-rose-500/20"
                     : "bg-blue-600 hover:bg-blue-500 text-white shadow-md shadow-blue-500/20"
                 }`}
               >
                 {isRecording ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
                 <span className="hidden sm:inline">
-                  {isRecording ? "Stop Recording" : "Speak (Mic)"}
+                  {isTranscribing
+                    ? "Transcribing..."
+                    : isRecording
+                    ? "Stop Mic"
+                    : "Speak (Mic)"}
                 </span>
               </button>
 
@@ -1505,24 +1739,38 @@ export default function GDRoomPage() {
               <div className="relative flex-1">
                 <input
                   type="text"
-                  value={userInput}
-                  onChange={(e) => setUserInput(e.target.value)}
+                  value={
+                    interimText
+                      ? userInput.trim()
+                        ? `${userInput.trim()} ${interimText}`
+                        : interimText
+                      : userInput
+                  }
+                  onChange={(e) => {
+                    interimTextRef.current = "";
+                    setInterimText("");
+                    setUserInput(e.target.value);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       handleSendMessage();
                     }
                   }}
                   placeholder={
-                    isRecording
-                      ? "Listening to your voice..."
-                      : "Type your argument or click 'Speak' to use microphone..."
+                    isTranscribing
+                      ? "Transcribing your recorded speech..."
+                      : isRecording && recordingMode === "audio"
+                      ? "Recording voice clip... click 'Stop Mic' when finished"
+                      : isRecording
+                      ? "Listening... speak now and your words will appear here"
+                      : "Type your argument or click 'Speak (Mic)' to talk..."
                   }
                   className="w-full px-4 py-3 bg-slate-900 border border-slate-700 rounded-xl text-white text-xs sm:text-sm placeholder:text-slate-500 focus:outline-none focus:border-electric-400 pr-12"
                 />
                 <button
                   type="button"
                   onClick={() => handleSendMessage()}
-                  disabled={!userInput.trim() || isAiResponding}
+                  disabled={(!userInput.trim() && !interimText.trim()) || isAiResponding || isTranscribing}
                   className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg bg-electric-500 hover:bg-electric-400 text-white disabled:opacity-40 transition-colors"
                 >
                   <Send className="w-4 h-4" />
@@ -1532,7 +1780,13 @@ export default function GDRoomPage() {
 
             <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
               <span>
-                {speechSupported
+                {isTranscribing
+                  ? "Converting speech to text..."
+                  : isRecording && recordingMode === "audio"
+                  ? "Audio recording active • Click 'Stop Mic' to transcribe"
+                  : isRecording
+                  ? "Live speech-to-text active • Click 'Stop Mic' or press Enter to send"
+                  : speechSupported
                   ? "Speak via mic or type text • Press Enter to submit"
                   : "Speech recognition unavailable in this browser; text input active."}
               </span>

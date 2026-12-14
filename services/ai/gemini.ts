@@ -117,6 +117,70 @@ export async function callGemini(
   return "";
 }
 
+export async function transcribeAudioWithGemini(
+  base64Audio: string,
+  mimeType: string = "audio/webm",
+  userId?: string
+): Promise<string> {
+  const genAI = getClient();
+  if (!genAI || !base64Audio) {
+    return "";
+  }
+
+  const orderedModels = cachedWorkingModel
+    ? [cachedWorkingModel, ...MODEL_CANDIDATES.filter((m) => m !== cachedWorkingModel)]
+    : MODEL_CANDIDATES;
+
+  for (const modelName of orderedModels) {
+    try {
+      const model = genAI.getGenerativeModel({ model: modelName });
+      const result = await model.generateContent([
+        {
+          inlineData: {
+            mimeType,
+            data: base64Audio,
+          },
+        },
+        {
+          text: "Transcribe the exact spoken words from this audio clip in clean English. Return ONLY the transcript text with no commentary or quotes. If there is no speech, return an empty string.",
+        },
+      ]);
+
+      const text = (await result.response).text().trim();
+      cachedWorkingModel = modelName;
+      lastGeminiError = null;
+
+      if (userId) {
+        try {
+          await AIUsage.create({
+            userId,
+            serviceType: "recording",
+            aiModel: modelName,
+            tokenUsage: Math.max(20, text.length / 4),
+            requestCount: 1,
+          });
+        } catch {
+          // Silently continue
+        }
+      }
+
+      return text;
+    } catch (error: any) {
+      const msg = error?.message || String(error);
+      lastGeminiError = msg.slice(0, 140);
+      console.warn(`[Gemini Audio STT Error - ${modelName}]:`, msg);
+      if (/API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(msg)) {
+        break;
+      }
+      if (cachedWorkingModel === modelName) {
+        cachedWorkingModel = null;
+      }
+    }
+  }
+
+  return "";
+}
+
 export async function callGeminiJSON<T>(
   prompt: string,
   systemInstruction?: string,
